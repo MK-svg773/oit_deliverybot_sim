@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import time
 
 from action_msgs.msg import GoalStatusArray
@@ -32,6 +33,74 @@ import yaml
 
 
 STOP_REQUESTED = False
+SHARED_INSTALL_ROOT = Path('/home/ubuntu/ros2_ws/install')
+
+
+def find_git_repo(start_dir):
+    """Return the enclosing git worktree root for start_dir, or None."""
+    result = subprocess.run(
+        ['git', '-C', str(start_dir), 'rev-parse', '--show-toplevel'],
+        capture_output=True, text=True, check=False)
+    if result.returncode != 0:
+        return None
+    top = result.stdout.strip()
+    return Path(top) if top else None
+
+
+def check_final_run_guards(
+    seed_set, allow_dirty=False, allow_shared_install=False,
+    repo_dir=None, ament_prefix_path=None,
+):
+    """Enforce clean commit (E-03) and isolated install (E-05) for final runs."""
+    if seed_set != 'final':
+        return
+    if not allow_dirty:
+        search_dir = (
+            Path(repo_dir) if repo_dir is not None else Path(__file__).resolve().parents[1])
+        repo_root = find_git_repo(search_dir)
+        if repo_root is None and repo_dir is None:
+            repo_root = find_git_repo(Path.cwd())
+        if repo_root is not None:
+            status = subprocess.run(
+                ['git', '-C', str(repo_root), 'status', '--porcelain'],
+                capture_output=True, text=True, check=False)
+            if status.returncode == 0 and status.stdout.strip():
+                raise RuntimeError(
+                    f'Refusing --seed_set final with uncommitted changes in {repo_root}; '
+                    'commit first or pass --allow-dirty')
+    if not allow_shared_install:
+        raw_prefix = (
+            os.environ.get('AMENT_PREFIX_PATH', '')
+            if ament_prefix_path is None else ament_prefix_path)
+        shared = SHARED_INSTALL_ROOT.resolve()
+        for entry in raw_prefix.split(os.pathsep):
+            if not entry:
+                continue
+            resolved = Path(entry).expanduser().resolve()
+            if resolved == shared or shared in resolved.parents:
+                raise RuntimeError(
+                    f'Refusing --seed_set final from shared install ({SHARED_INSTALL_ROOT}); '
+                    'source an isolated worktree install or pass --allow-shared-install')
+
+
+def check_fastdds_shm_leftovers(shm_dir=Path('/dev/shm')):
+    """Count leftover Fast DDS shared-memory files in shm_dir."""
+    directory = Path(shm_dir)
+    if not directory.is_dir():
+        return 0
+    return sum(1 for _ in directory.glob('fastrtps_*'))
+
+
+def warn_fastdds_shm_leftovers(shm_dir=Path('/dev/shm'), stream=None):
+    """Warn if leftover Fast DDS SHM files remain without deleting them."""
+    count = check_fastdds_shm_leftovers(shm_dir)
+    if count > 0:
+        out = sys.stderr if stream is None else stream
+        print(
+            f'WARNING: {count} Fast DDS SHM file(s) remain in {shm_dir} (fastrtps_*). '
+            'Run `fastdds shm clean` once no ROS 2 processes are running.',
+            file=out, flush=True)
+    return count
 
 
 def request_stop(_signal, _frame):
@@ -538,7 +607,18 @@ def main():
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--domain', default='71')
     parser.add_argument('--wall_timeout', type=float, default=600.)
+    parser.add_argument('--allow-dirty', action='store_true',
+                        help='Allow --seed_set final with uncommitted git changes')
+    parser.add_argument('--allow-shared-install', action='store_true',
+                        help='Allow --seed_set final when sourced from shared ros2_ws/install')
     args = parser.parse_args()
+    try:
+        check_final_run_guards(
+            args.seed_set,
+            allow_dirty=args.allow_dirty,
+            allow_shared_install=args.allow_shared_install)
+    except RuntimeError as exc:
+        parser.error(str(exc))
     args.environment = args.environment.expanduser().resolve()
     environment = yaml.safe_load(args.environment.read_text())
     config = Path(get_package_share_directory('oit_deliverybot_sim')) / 'config/simulation'
@@ -591,6 +671,7 @@ def main():
         print(f'Results and plots: {root}', flush=True)
     finally:
         rclpy.shutdown()
+        warn_fastdds_shm_leftovers()
 
 
 if __name__ == '__main__':
